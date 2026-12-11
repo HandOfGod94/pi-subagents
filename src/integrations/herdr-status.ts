@@ -55,15 +55,50 @@ export interface HerdrStatusBridgeOptions {
 export interface HerdrStatusBridge {
 	/**
 	 * Binds the pane owner. Only the root interactive session may publish pane
-	 * metadata: headless parents (print/json), non-UI harnesses, and child
-	 * runtimes must never fight the pane's lifecycle authority over display
-	 * state. Also re-syncs runs that survived a reload/resume.
+	 * metadata or the Herdr Core root status: headless parents (print/json),
+	 * non-UI harnesses, and child runtimes must never fight the pane's
+	 * lifecycle authority over display state. Also re-syncs runs that survived
+	 * a reload/resume.
 	 */
 	sessionStarted(input: { hasUI: boolean; runs: Iterable<HerdrStatusRun> }): void;
 	syncRuns(): void;
 	agentStarted(): void;
+	/** The parent turn has settled. Pi writes its own resting status after this returns. */
+	agentSettled(): void;
+	promptOpened(): void;
+	promptClosed(): void;
+	compactionStarted(): void;
+	/** Write the root record again after Pi replays the status it stored. */
+	replay(): void;
 	flush(): Promise<void>;
 	dispose(): void;
+}
+
+const CORE_REPLAY_DELAYS_MS = [0, 50, 250];
+const MAX_ROOT_MSG_BYTES = 2048;
+
+function herdrCoreTerminal(env: Record<string, string | undefined>): boolean {
+	return typeof env.HC_TERMINAL_ID === "string" && env.HC_TERMINAL_ID.trim().length > 0;
+}
+
+function encodeRootMessage(text: string): string {
+	let bytes = Buffer.from(sanitizeDisplayText(text).trim(), "utf-8");
+	if (bytes.length > MAX_ROOT_MSG_BYTES) {
+		let end = MAX_ROOT_MSG_BYTES;
+		while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+		bytes = bytes.subarray(0, end);
+	}
+	return bytes.toString("base64");
+}
+
+/** Root OSC 7501 record: no `id`. Herdr's working mark reads this record. */
+function rootStatusReport(state: "working" | "idle", message?: string): string {
+	const pairs = [`state=${state}`, "app=pi"];
+	if (message) {
+		const encoded = encodeRootMessage(message);
+		if (encoded) pairs.push(`msg=${encoded}`);
+	}
+	return `\x1b]7501;${pairs.join(":")}\x1b\\`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -131,7 +166,15 @@ function attentionRunId(data: unknown): string | undefined {
 export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): HerdrStatusBridge {
 	const env = options.env ?? process.env;
 	const paneId = env.HERDR_PANE_ID;
-	const enabled = env.HERDR_ENV === "1" && typeof paneId === "string" && paneId.length > 0;
+	const paneEnabled = env.HERDR_ENV === "1" && typeof paneId === "string" && paneId.length > 0;
+	// Herdr Core (`hc`, the desktop app) does not set HERDR_ENV. Its working mark is the root
+	// OSC 7501 record, which Pi clears when its own turn settles. `herdr:busy` stays the
+	// multiplexer signal and is not emitted here.
+	const coreEnabled = herdrCoreTerminal(env)
+		&& process.stdout.isTTY === true
+		&& env.TERM !== "dumb"
+		&& env.PI_PROGRAM_STATUS !== "0";
+	const tracking = paneEnabled || coreEnabled;
 	const runHerdr = options.runHerdr;
 	const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
 	const refreshMs = options.refreshMs ?? DEFAULT_REFRESH_MS;
@@ -151,6 +194,13 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	let draining = false;
 	let drainPromise = Promise.resolve();
 	let refreshTimer: ReturnType<typeof setInterval> | undefined;
+	// Pi stores its own root status and writes it after agent_settled returns, and again on
+	// resume. These timers rewrite that record once Pi has had its turn.
+	let parentSettled = true;
+	let promptOpen = false;
+	let overriding = false;
+	let coreGeneration = 0;
+	const coreTimers = new Set<ReturnType<typeof setTimeout>>();
 
 	const activeAgentNames = (): string[] => [...new Set([...runs.values()].flatMap((run) => run.agents?.length ? run.agents : run.agent ? [run.agent] : []))];
 	// Preserve the minimum count for ordinary runs with incomplete status;
@@ -198,8 +248,51 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		});
 	};
 
+	const cancelCore = (): void => {
+		coreGeneration += 1;
+		for (const handle of coreTimers) clearTimeout(handle);
+		coreTimers.clear();
+	};
+
+	const writeRoot = (state: "working" | "idle", message?: string): void => {
+		process.stdout.write(rootStatusReport(state, message));
+	};
+
+	const applyCore = (): void => {
+		if (!coreEnabled || !rootSession || disposed || !parentSettled || promptOpen) return;
+		if (runs.size > 0) {
+			overriding = true;
+			writeRoot("working", label());
+			return;
+		}
+		if (!overriding) return;
+		overriding = false;
+		writeRoot("idle");
+	};
+
+	const scheduleCore = (): void => {
+		const ticket = ++coreGeneration;
+		for (const handle of coreTimers) clearTimeout(handle);
+		coreTimers.clear();
+		if (!coreEnabled || !rootSession || disposed || !parentSettled || promptOpen) return;
+		for (const delay of CORE_REPLAY_DELAYS_MS) {
+			const handle = setTimeout(() => {
+				coreTimers.delete(handle);
+				if (ticket !== coreGeneration) return;
+				applyCore();
+			}, delay);
+			handle.unref?.();
+			coreTimers.add(handle);
+		}
+	};
+
+	const onContinue = (): void => {
+		if (!parentSettled || promptOpen || (runs.size === 0 && !overriding)) return;
+		scheduleCore();
+	};
+
 	const publish = (): void => {
-		if (!enabled || !rootSession || disposed || !paneId) return;
+		if (!paneEnabled || !rootSession || disposed || !paneId) return;
 		if (runs.size === 0 && !published) return;
 		const seq = String(nextMetadataReportSeq());
 		if (runs.size === 0) {
@@ -235,17 +328,17 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	};
 
 	const syncRefreshTimer = (): void => {
-		if (runs.size > 0 && refreshMs > 0 && !refreshTimer) {
+		if (paneEnabled && runs.size > 0 && refreshMs > 0 && !refreshTimer) {
 			refreshTimer = timers.setInterval(() => refresh(), refreshMs);
 			refreshTimer.unref?.();
-		} else if ((runs.size === 0 || refreshMs <= 0) && refreshTimer) {
+		} else if ((!paneEnabled || runs.size === 0 || refreshMs <= 0) && refreshTimer) {
 			timers.clearInterval(refreshTimer);
 			refreshTimer = undefined;
 		}
 	};
 
 	const syncBusy = (): void => {
-		if (!enabled || !rootSession || disposed) return;
+		if (!paneEnabled || !rootSession || disposed) return;
 		if (runs.size > 0) {
 			const text = label();
 			if (busyRaised && busyLabel === text) return;
@@ -296,11 +389,13 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		syncBusy();
 		syncRefreshTimer();
 		publish();
+		scheduleCore();
 	};
 
 	const refresh = (): void => {
 		if (!options.getRuns) {
 			publish();
+			scheduleCore();
 			return;
 		}
 		try {
@@ -308,6 +403,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		} catch {
 			// Keep the last known active projection and retry on the next refresh.
 			publish();
+			scheduleCore();
 		}
 	};
 
@@ -316,7 +412,9 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		if (typeof unsubscribe === "function") subscriptions.push(unsubscribe);
 	};
 
-	if (enabled) {
+	if (coreEnabled && process.platform !== "win32") process.on("SIGCONT", onContinue);
+
+	if (tracking) {
 		subscribe(HERDR_FOREGROUND_CONTROL_CHANGED_EVENT, () => {
 			if (rootSession && options.getRuns) refresh();
 		});
@@ -329,6 +427,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			syncBusy();
 			syncRefreshTimer();
 			publish();
+			scheduleCore();
 		});
 		subscribe(SUBAGENT_ASYNC_COMPLETE_EVENT, (data) => {
 			if (!rootSession) return;
@@ -339,6 +438,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			syncBusy();
 			syncRefreshTimer();
 			publish();
+			scheduleCore();
 		});
 		subscribe(SUBAGENT_CONTROL_EVENT, (data) => {
 			if (!rootSession) return;
@@ -350,16 +450,37 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 
 	return {
 		agentStarted() {
+			parentSettled = false;
+			overriding = false;
+			cancelCore();
 			for (const id of attentionRuns) acknowledgedAttention.add(id);
 			clearAttention();
 		},
+		agentSettled() {
+			parentSettled = true;
+			scheduleCore();
+		},
+		promptOpened() {
+			promptOpen = true;
+			cancelCore();
+		},
+		promptClosed() {
+			promptOpen = false;
+			if (parentSettled) scheduleCore();
+		},
+		compactionStarted() {
+			cancelCore();
+		},
+		replay() {
+			if (parentSettled && !promptOpen) scheduleCore();
+		},
 		sessionStarted({ hasUI, runs: restoredRuns }) {
-			if (!enabled || disposed || hasUI !== true) return;
+			if (!tracking || disposed || hasUI !== true) return;
 			rootSession = true;
 			replaceRuns(restoredRuns);
 		},
 		syncRuns() {
-			if (!enabled || !rootSession || disposed) return;
+			if (!tracking || !rootSession || disposed) return;
 			refresh();
 		},
 		async flush() {
@@ -367,6 +488,10 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		},
 		dispose() {
 			if (disposed) return;
+			cancelCore();
+			if (coreEnabled && process.platform !== "win32") process.off("SIGCONT", onContinue);
+			if (overriding && coreEnabled && rootSession) writeRoot("idle");
+			overriding = false;
 			clearAttention();
 			acknowledgedAttention.clear();
 			runs.clear();

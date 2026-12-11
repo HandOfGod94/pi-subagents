@@ -33,7 +33,7 @@ subagent_status({ id: "..." })      // one run
 
 Or ask naturally: "Show me the current async runs."
 
-In a terminal that supports [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status), each background run is also reported to the terminal as working, waiting on you, finished, or failed. See [`programStatus`](configuration.md#programstatus).
+In a terminal that supports [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status), each background run is also reported to the terminal as working, waiting on you, finished, or failed. See [`programStatus`](configuration.md#programstatus). Those are child records under `subagents/`. The Herdr desktop app paints its working mark from the root record, which Pi clears when its own turn settles. In a Herdr Core terminal the status bridge writes that root record back to `working` until the last background child finishes.
 
 ### Usage and cost accounting
 

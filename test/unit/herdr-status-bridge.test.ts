@@ -811,4 +811,157 @@ describe("Herdr status bridge", () => {
 		assert.deepEqual(commands, []);
 		assert.equal(getRunsCalls, 0);
 	});
+
+	it("keeps a Herdr Core terminal working after the parent turn settles", () => {
+		const events = new FakeEvents();
+		const commands: string[][] = [];
+		const busyEvents: unknown[] = [];
+		const stdout = captureRootStatus();
+		const clock = installFakeTimeouts();
+		events.on("herdr:busy", (payload) => busyEvents.push(payload));
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HC_TERMINAL_ID: "t10f" },
+			runHerdr: (args) => commands.push([...args]),
+			refreshMs: 0,
+		});
+		try {
+			bridge.sessionStarted({ hasUI: true, runs: [] });
+			bridge.agentStarted();
+			events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-1", agent: "worker" });
+			clock.flush();
+			assert.deepEqual(stdout.writes, []);
+
+			bridge.agentSettled();
+			clock.flush();
+			assert.ok(stdout.writes.length > 0);
+			assert.deepEqual(decodeRoot(stdout.writes.at(-1)!), {
+				state: "working",
+				app: "pi",
+				msg: "⏳ 1 subagent (worker)",
+			});
+
+			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { runId: "run-1" });
+			clock.flush();
+			assert.deepEqual(decodeRoot(stdout.writes.at(-1)!), { state: "idle", app: "pi" });
+			assert.deepEqual(commands, []);
+			assert.deepEqual(busyEvents, []);
+		} finally {
+			bridge.dispose();
+			clock.restore();
+			stdout.restore();
+		}
+	});
+
+	it("leaves Pi's own status alone during a parent turn, a dialog, and when program status is off", () => {
+		const events = new FakeEvents();
+		const stdout = captureRootStatus();
+		const clock = installFakeTimeouts();
+		const bridge = registerHerdrStatusBridge({
+			events,
+			env: { HC_TERMINAL_ID: "t10f", PI_PROGRAM_STATUS: "0" },
+			runHerdr: () => {},
+			refreshMs: 0,
+		});
+		try {
+			bridge.sessionStarted({ hasUI: true, runs: [{ id: "run-1", agent: "worker" }] });
+			bridge.agentSettled();
+			clock.flush();
+			assert.deepEqual(stdout.writes, []);
+		} finally {
+			bridge.dispose();
+		}
+
+		const liveBridge = registerHerdrStatusBridge({
+			events,
+			env: { HC_TERMINAL_ID: "t10f" },
+			runHerdr: () => {},
+			refreshMs: 0,
+		});
+		try {
+			liveBridge.sessionStarted({ hasUI: true, runs: [] });
+			liveBridge.agentStarted();
+			events.emit(SUBAGENT_ASYNC_STARTED_EVENT, { id: "run-2", agent: "worker" });
+			liveBridge.agentSettled();
+			liveBridge.promptOpened();
+			clock.flush();
+			assert.deepEqual(stdout.writes, []);
+			liveBridge.promptClosed();
+			clock.flush();
+			assert.equal(decodeRoot(stdout.writes.at(-1)!).state, "working");
+
+			const queued = stdout.writes.length;
+			liveBridge.agentStarted();
+			clock.flush();
+			assert.equal(stdout.writes.length, queued);
+		} finally {
+			liveBridge.dispose();
+			clock.restore();
+			stdout.restore();
+		}
+	});
 });
+
+function installFakeTimeouts(): { flush: () => void; restore: () => void } {
+	const pending = new Map<number, () => void>();
+	let nextId = 1;
+	const previousSet = globalThis.setTimeout;
+	const previousClear = globalThis.clearTimeout;
+	globalThis.setTimeout = ((callback: () => void) => {
+		const id = nextId++;
+		pending.set(id, callback);
+		return { __id: id, unref() {} } as unknown as ReturnType<typeof setTimeout>;
+	}) as typeof setTimeout;
+	globalThis.clearTimeout = ((handle: ReturnType<typeof setTimeout>) => {
+		const id = (handle as { __id?: number } | undefined)?.__id;
+		if (id !== undefined) pending.delete(id);
+	}) as typeof clearTimeout;
+	return {
+		flush() {
+			const callbacks = [...pending.values()];
+			pending.clear();
+			for (const callback of callbacks) callback();
+		},
+		restore() {
+			globalThis.setTimeout = previousSet;
+			globalThis.clearTimeout = previousClear;
+		},
+	};
+}
+
+function captureRootStatus(): { writes: string[]; restore: () => void } {
+	const writes: string[] = [];
+	const stdout = process.stdout;
+	const previousWrite = stdout.write;
+	const previousTTY = stdout.isTTY;
+	Object.defineProperty(stdout, "isTTY", { value: true, configurable: true, writable: true });
+	stdout.write = ((chunk: unknown, encoding?: BufferEncoding, callback?: (error?: Error | null) => void) => {
+		const text = typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8");
+		if (text.startsWith("\x1b]7501;")) {
+			writes.push(text);
+			if (typeof encoding === "function") encoding();
+			else callback?.();
+			return true;
+		}
+		return previousWrite.call(stdout, chunk as never, encoding as never, callback as never);
+	}) as typeof stdout.write;
+	return {
+		writes,
+		restore() {
+			stdout.write = previousWrite;
+			Object.defineProperty(stdout, "isTTY", { value: previousTTY, configurable: true, writable: true });
+		},
+	};
+}
+
+function decodeRoot(report: string): Record<string, string> {
+	const match = /^\x1b\]7501;(.*)\x1b\\$/.exec(report);
+	assert.ok(match, `not an OSC 7501 report: ${JSON.stringify(report)}`);
+	const fields = Object.fromEntries(match[1]!.split(":").map((pair) => {
+		const at = pair.indexOf("=");
+		return [pair.slice(0, at), pair.slice(at + 1)];
+	}));
+	if (fields.msg) fields.msg = Buffer.from(fields.msg, "base64").toString("utf8");
+	assert.equal(fields.id, undefined);
+	return fields;
+}

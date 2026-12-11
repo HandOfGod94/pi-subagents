@@ -1185,9 +1185,20 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	pi.on("agent_settled", () => {
 		resumeWidgetsAfterCompaction();
 		programStatus.agentSettled();
+		herdrStatusBridge.agentSettled();
 	});
 
+	// Current Pi emits these. A type snapshot that does not list them still accepts the
+	// registration: an unknown name only stores a listener.
+	const onHostEvent = (event: string, handler: () => void) => {
+		(pi.on as (name: string, handle: () => void) => void)(event, handler);
+	};
+	onHostEvent("ui_prompt_start", () => { herdrStatusBridge.promptOpened(); });
+	onHostEvent("ui_prompt_end", () => { herdrStatusBridge.promptClosed(); });
+	onHostEvent("session_info_changed", () => { herdrStatusBridge.replay(); });
+
 	pi.on("session_before_compact", (event) => {
+		herdrStatusBridge.compactionStarted();
 		if (event.reason !== "manual") suspendWidgetsForCompaction();
 	});
 
@@ -1196,6 +1207,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	// background work (Pi never continues that run). Pi emits session_compact before it clears its compaction
 	// state, so wait until the session is idle and compact() has returned. A run that starts first cancels it.
 	const wakeAfterCompaction = (completed: boolean) => (event: { reason: string }, ctx: ExtensionContext) => {
+		herdrStatusBridge.replay();
 		if (event.reason !== "manual") return;
 		const sessionManager = ctx.sessionManager;
 		if (completed && compactionInterruptedRun(sessionManager)) compactionInterruptedParent = true;

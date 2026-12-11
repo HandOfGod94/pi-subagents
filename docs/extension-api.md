@@ -608,9 +608,9 @@ Ghostty 1.3+ on macOS is the second bundled open-only plugin, using Ghostty's pr
 
 When Pi runs inside [Herdr](https://herdr.dev), pi-subagents automatically reports active async-run counts through Herdr pane metadata.
 
-- The bridge is enabled only when Herdr supplies `HERDR_ENV=1` and `HERDR_PANE_ID`; outside Herdr it registers no listeners or timers.
+- Pane metadata is enabled only when the Herdr multiplexer supplies `HERDR_ENV=1` and `HERDR_PANE_ID`. The Herdr desktop app sets `HC_TERMINAL_ID` instead. There, the bridge writes Pi's root OSC 7501 record: `working` after the parent turn settles while a background child is still running, and `idle` when the last one finishes. A live parent turn and an open dialog stay with Pi. `herdr:busy` is not emitted for that app.
 - It restores current-session active runs after `/reload` or `/resume`, refreshes metadata while work is active, and clears it on completion or shutdown.
-- The bridge emits `herdr:busy` while async work remains and never raises `herdr:blocked`, because a child's attention request goes to the parent agent, not the user. Herdr's Pi integration does not consume `herdr:busy` yet, so the pane's dot follows the parent's own turn and the metadata label shows the active work.
+- The bridge emits `herdr:busy` while async work remains in a multiplexer pane, and never raises `herdr:blocked`, because a child's attention request goes to the parent agent, not the user. The multiplexer's Pi integration does not consume `herdr:busy` yet, so that pane's dot follows the parent's own turn and the metadata label shows the active work.
 - The owning Pi session is the only publisher for its own pane metadata. When an active workflow has an explicit bounded `label`, the newest active label appears in the summary; overlapping completion restores the previous active label. Raw task and goal prompts never enter Herdr metadata. The compact `title-suffix` is always `⏳N`, where N is the number of active subagents, so it stays short in narrow sidebar rows. Attention adds `⚠`, and the suffix is cleared when active work reaches zero.
 
 To show the reported label in the expanded Agent sidebar, include `state_text` or `$summary` in its row layout:
